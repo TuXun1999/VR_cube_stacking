@@ -23,6 +23,9 @@ immediately and executed by the corresponding robot arm.
 ├── test_ur5e_robotiq_pose.py       # Genesis scene and robot controller
 ├── stacking_panel.py               # Interactive placement panel
 ├── vr_json_cube_stacking.py        # VR table-map importer and robot replay
+├── cube_stack_layout.py           # Shared Genesis-free V2 map parser
+├── cube_stack_stream.py           # Live stream decoder and acceptance queue
+├── tests/                         # Parser, real TCP, and live lifecycle checks
 ├── example_table_data.json         # Example openup.cube_stack.map input
 ├── table_frame.png                 # VR table-frame convention
 ├── export_ur5e_robotiq_video.sh    # Headless video-export helper
@@ -35,7 +38,7 @@ The `outputs/` directory is created automatically when a video is exported.
 
 ## Requirements
 
-- Python 3.10 (the tested version)
+- Python 3.10+ (live integration tested with Python 3.11)
 - A graphical desktop for `--design`
 - Tkinter (`python3-tk` on Ubuntu/Debian)
 - FFmpeg for MP4 export
@@ -141,6 +144,87 @@ Headless execution and video recording are also supported:
 python3 vr_json_cube_stacking.py --headless --speed 3
 python3 vr_json_cube_stacking.py --record outputs/vr_json_cube_stacking.mp4
 ```
+
+## Connect the OpenUp Cube Stack table live
+
+Start the OpenUp table with `/cube_stack/simulation_port` set to `9036`
+(the Windows table configuration already sets it). The table sends complete
+`CubeStack/Map` snapshots immediately after placements and at least once per
+second while connected. Headset events continue on the separate port `9035`.
+Then start the Genesis receiver:
+
+```powershell
+.\.venv\Scripts\python.exe vr_json_cube_stacking.py --live --host 127.0.0.1 --port 9036 --pool-per-color 30
+```
+
+On Linux/macOS with the environment active:
+
+```bash
+python3 vr_json_cube_stacking.py --live --host 127.0.0.1 --port 9036 --pool-per-color 30
+```
+
+The receiver waits for the first map, including an empty table, builds Genesis
+once, and prints `ready` after scene initialization. It prebuilds 30 parked
+8 cm cubes for each color before `scene.build()`. Each accepted addition
+reserves one pool object and enters the queue in the table's placement order.
+Imported positions and rotations remain arbitrary; the VR replay chooses the
+arm on the target side of the table. `queued`, `started`, and `completed`
+console messages distinguish accepted work from finished robot motion.
+Network ingestion continues during trajectories, and only the outer loop
+starts a placement.
+
+Use the existing `--headless`, `--speed`, `--record`, `--fps`, and `--physical`
+flags with `--live`. For a bounded headless run:
+
+```powershell
+.\.venv\Scripts\python.exe vr_json_cube_stacking.py --live --headless --max-cubes 3 --timeout 20
+```
+
+`--max-cubes N` stops after N completed placements in live mode; `0` runs
+continuously. `--timeout SEC` limits the initial wait for table metadata and
+does not interrupt a trajectory. Ctrl+C ends the session. A separate
+receive-only diagnostic exercises the same real decoding, validation, pool
+reservation, and queue acceptance without importing Genesis:
+
+```powershell
+.\.venv\Scripts\python.exe vr_json_cube_stacking.py --receive-only --host 127.0.0.1 --port 9036 --max-cubes 3 --timeout 20
+```
+
+Receive-only needs NumPy and Python but does not need Genesis. It exits with
+status 0 once N cubes have been accepted, and reports `completed=0` because
+no robot ran. Its timeout covers the entire diagnostic. A timeout, malformed
+message, pool exhaustion, or rejected map exits with status 1. Omitting both
+limits keeps receiving until Ctrl+C.
+
+The wire format is two uint32 little-endian length-prefixed blocks: a JSON
+header followed by the UTF-8 V2 `openup.cube_stack.map` payload. The header
+uses `stream: CubeStack/Map`, `content_type: application/json`, a matching
+`payload_bytes`, and a **string** containing JSON metadata with
+`protocol_version: 1` and a per-table-process `session_id`. Each block is
+limited to 64 MiB. The original table-local positions and scaled row-major
+`object_to_table` matrices use the same parser as offline file replay.
+
+Maps must keep the table metadata and every previously accepted cube record
+unchanged. Repeated snapshots and reconnecting to the same table process
+never duplicate queued, active, or completed cubes. Transport failures retry
+without clearing accepted work. Moving/deleting cubes, changing table
+metadata, starting another table process, exceeding a color pool, or an IK
+failure produces a visible `HALTED` state and stops further robot commands.
+A partial motion is never retried automatically. Begin a fresh simulation
+explicitly after resolving the cause. Kinematic replay preserves requested
+poses; `--physical` enables free rigid bodies to assess stability separately.
+
+Run the complete test suite from this directory:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -v
+```
+
+For the parser/network/lifecycle suite on a machine without Genesis, use
+`python -m unittest discover -s tests -v`. These tests use real localhost
+sockets; the live motion boundary uses lightweight Genesis doubles. The
+original `test_ur5e_robotiq_pose.py` is also an interactive demo and imports
+Genesis during full repository discovery.
 
 ## Third-party robot assets
 
