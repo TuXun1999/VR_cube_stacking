@@ -1,10 +1,13 @@
 import argparse
 from dataclasses import dataclass, replace
+import math
 from pathlib import Path
+import random
 import time
 
 import numpy as np
 
+from cube_stack_discovery import DEFAULT_INTERVAL, InventoryDiscovery
 from cube_stack_layout import (
     CubePlacement, PiecePlacement, TableLayout, as_piece, load_table_layout, parse_table_layout,
     quaternion_to_rotation,
@@ -99,6 +102,7 @@ class DemoOptions:
     physical: bool = False
     live: bool = False
     pool_per_color: int = 30
+    inventory_limited: bool = False
 
     def validate(self):
         if self.speed <= 0:
@@ -160,7 +164,8 @@ class ColorCubeDemo:
 
         self._configure_arm(self.left_arm)
         self._configure_arm(self.right_arm)
-        self._initialize_poses()
+        if not options.inventory_limited:
+            self._initialize_poses()
 
     def _create_scene(self):
         return gs.Scene(
@@ -377,13 +382,18 @@ class ColorCubeDemo:
         self.scene.step()
 
     def _step(self):
-        if self.live_client is not None:
+        while self.live_client is not None:
             self.live_client.pump()
             queue = self.live_queue if getattr(self, "live_queue", None) is not None else self.live_client.queue
             if queue.halted:
                 raise RuntimeError(f"HALTED: {queue.halt_reason}")
             if queue.reset_pending:
                 raise ResetRequested()
+            if not getattr(queue, "inventory_limited", False) or queue.command_authorized:
+                break
+            if queue.active is None:
+                return
+            time.sleep(SIM_DT)
         self.scene.step()
         self.step_count += 1
         if self.carried_block is not None:
@@ -986,7 +996,11 @@ class ColorCubeDemo:
                         continue
                     self._resolve_obstruction(cube_id, desired, {placement.cube_id}, deferred)
                 supplies = [item for item in self.pool_cubes.values()
-                            if item.color == placement.color_name and item.length == placement.length and item.cube_id is None]
+                            if item.color == placement.color_name and item.length == placement.length]
+                if getattr(self.live_queue, "inventory_limited", False):
+                    revealed = self.live_queue.discovery.count(placement.color_name, placement.length)
+                    supplies = supplies[:revealed]
+                supplies = [item for item in supplies if item.cube_id is None]
                 if not supplies:
                     raise RuntimeError(f"No reusable {placement.color_name} supply piece of length {placement.length}")
                 side = "right" if placement.position[1] >= 0 else "left"
@@ -1030,7 +1044,7 @@ class ColorCubeDemo:
             self.carried_tool_to_piece = None
 
     def run_live(self, queue, client, max_cubes=0):
-        """Only this outer loop starts commands; _step only receives/enqueues."""
+        """Start commands and publish actual state only at outer-loop boundaries."""
         self.live_client = client
         self.live_queue = queue
         self._start_recording()
@@ -1040,6 +1054,13 @@ class ColorCubeDemo:
                 client.pump()
                 if queue.halted:
                     raise RuntimeError(f"HALTED: {queue.halt_reason}")
+                if queue.inventory_limited:
+                    if not queue.command_authorized:
+                        time.sleep(SIM_DT)
+                        continue
+                    if not queue.reset_pending and not queue.discovery.ready:
+                        self._initialize_poses()
+                        queue.mark_inventory_ready()
                 if not queue.reset_pending:
                     self._sample_physical_state(queue)
                 command = queue.start_next()
@@ -1058,6 +1079,8 @@ class ColorCubeDemo:
                     elif command.kind == "delete":
                         self.delete_live_cube(command.placement)
                     queue.complete_active()
+                    if command.kind == "reset" and queue.inventory_limited:
+                        queue.mark_inventory_ready()
                     self._sample_physical_state(queue)
                     client.publish_robot_state()
                 except ResetRequested:
@@ -1120,18 +1143,22 @@ def main(
 
 def live_main(host="127.0.0.1", port=9036, pool_per_color=30, receive_only=False,
               max_cubes=0, timeout=0, show_viewer=True, record_path=None,
-              video_fps=30, speed=1.25, physical=False):
+              video_fps=30, speed=1.25, physical=False,
+              discovery_interval=DEFAULT_INTERVAL, discovery_seed=None):
     from cube_stack_stream import LiveMapQueue, LiveStreamClient
 
     def report(message):
         print(message, flush=True)
 
-    queue = LiveMapQueue(pool_per_color=pool_per_color, report=report)
+    discovery = None if receive_only else InventoryDiscovery(
+        pool_per_color, interval=discovery_interval, rng=random.Random(discovery_seed))
+    queue = LiveMapQueue(pool_per_color=pool_per_color, report=report,
+                         discovery=discovery, receive_only=receive_only)
     client = LiveStreamClient(queue, host=host, port=port, report=report)
     deadline = time.monotonic() + timeout if timeout else None
     try:
         print(f"waiting: CubeStack/Map at {host}:{port}", flush=True)
-        while receive_only or queue.layout is None:
+        while receive_only or not queue.command_authorized:
             client.pump()
             if queue.halted:
                 raise RuntimeError(f"HALTED: {queue.halt_reason}")
@@ -1139,13 +1166,15 @@ def live_main(host="127.0.0.1", port=9036, pool_per_color=30, receive_only=False
                 print(f"receive-only complete: session={queue.session_id} accepted={queue.accepted_count} completed=0", flush=True)
                 return queue
             if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("Timed out receiving the requested live map/cube count")
-            time.sleep(0.01)
+                raise TimeoutError("Timed out waiting for a live map, inventory grant, or requested cube count")
+            if receive_only or not queue.command_authorized:
+                time.sleep(0.01)
         options = DemoOptions(
             layout=queue.layout, live=True, pool_per_color=pool_per_color,
             show_viewer=show_viewer,
             record_path=Path(record_path).expanduser() if record_path is not None else None,
             video_fps=video_fps, speed=speed, physical=physical,
+            inventory_limited=queue.inventory_limited,
         )
         try:
             demo = ColorCubeDemo(options)
@@ -1208,11 +1237,16 @@ def parse_args(argv=None):
     parser.add_argument("--host", default="127.0.0.1", help="OpenUp table host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9036, help="OpenUp simulation stream port (default: 9036)")
     parser.add_argument("--pool-per-color", type=int, default=30, help="prebuilt 8 cm cubes per color (default: 30)")
+    parser.add_argument("--discovery-interval", type=float, default=DEFAULT_INTERVAL,
+                        help="seconds between simulated discoveries (default: 2.0)")
+    parser.add_argument("--discovery-seed", type=int, help="seed for repeatable simulated discoveries")
     parser.add_argument("--max-cubes", type=int, default=0, help="stop after N completed live placements or accepted receive-only cubes (0: continuous)")
-    parser.add_argument("--timeout", type=float, default=0, help="seconds to wait for startup metadata or receive-only target count (0: unlimited; never interrupts motion)")
+    parser.add_argument("--timeout", type=float, default=0, help="seconds to wait for startup metadata, inventory grant, or receive-only target count (0: unlimited)")
     args = parser.parse_args(argv)
     if not 0 < args.port < 65536 or args.pool_per_color <= 0 or args.max_cubes < 0 or args.timeout < 0:
         parser.error("port must be 1..65535, pool-per-color positive, max-cubes and timeout nonnegative")
+    if not math.isfinite(args.discovery_interval) or args.discovery_interval <= 0:
+        parser.error("discovery-interval must be positive and finite")
     return args
 
 
@@ -1229,7 +1263,8 @@ if __name__ == "__main__":
         if args.live or args.receive_only:
             live_main(host=args.host, port=args.port, pool_per_color=args.pool_per_color,
                       receive_only=args.receive_only, max_cubes=args.max_cubes,
-                      timeout=args.timeout, **options)
+                      timeout=args.timeout, discovery_interval=args.discovery_interval,
+                      discovery_seed=args.discovery_seed, **options)
         else:
             main(map_path=args.map_path, **options)
     except KeyboardInterrupt:
