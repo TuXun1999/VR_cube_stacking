@@ -1,0 +1,10 @@
+{
+  "registration": {"format":"openup.cube_stack.inventory","version":1,"session_id":"fixture-table","producer_id":"fixture-controller","reset_generation":0,"inventory_revision":0,"ready":false,"discovered":{"red":[0,0,0],"green":[0,0,0],"blue":[0,0,0]}},
+  "ready": {"format":"openup.cube_stack.inventory","version":1,"session_id":"fixture-table","producer_id":"fixture-controller","reset_generation":0,"inventory_revision":1,"ready":true,"discovered":{"red":[0,0,0],"green":[0,0,0],"blue":[0,0,0]}},
+  "two_red_singles": {"format":"openup.cube_stack.inventory","version":1,"session_id":"fixture-table","producer_id":"fixture-controller","reset_generation":0,"inventory_revision":2,"ready":true,"discovered":{"red":[2,0,0],"green":[0,0,0],"blue":[0,0,0]}},
+  "all_formations": {"format":"openup.cube_stack.inventory","version":1,"session_id":"fixture-table","producer_id":"fixture-controller","reset_generation":0,"inventory_revision":3,"ready":true,"discovered":{"red":[2,2,2],"green":[2,2,2],"blue":[2,2,2]}},
+  "map_ungranted_metadata": {"protocol_version":4,"session_id":"fixture-table","inventory_producer_id":null},
+  "map_granted_metadata": {"protocol_version":4,"session_id":"fixture-table","inventory_producer_id":"fixture-controller"},
+  "empty_robot_state": {"session_id":"fixture-table","producer_id":"fixture-controller","reset_generation":0,"revision":0,"cubes":[]},
+  "peer_begin_payload": {"version":1,"limited":true,"ready":true,"available":{"red":[2,0,0],"green":[0,0,0],"blue":[0,0,0]}}
+}
