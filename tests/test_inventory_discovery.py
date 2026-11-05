@@ -1,4 +1,6 @@
 """Protocol 4 admission, discovery timing, and producer output framing."""
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import random
@@ -301,6 +303,73 @@ class InventoryStreamTests(unittest.TestCase):
         self.assertEqual(frames[0][1]["discovered"]["red"], [1, 0, 0])
         self.assertEqual(frames[1][1], dict(FIXTURE["registration"], reset_generation=1))
         self.assertFalse(self.queue.command_authorized)
+
+    def finite_demo(self):
+        self.claim()
+        self.clock.now = 2.
+        self.client.pump()
+        self.socket.frames()
+        self.send_map(inventory_map(("last", "red", 1), revision=1), PRODUCER)
+        demo = ColorCubeDemo.__new__(ColorCubeDemo)
+        demo.options = SimpleNamespace(pool_per_color=30)
+        demo._start_recording = lambda: None
+        demo._stop_recording = lambda settle=False: None
+        demo._sample_physical_state = lambda queue: None
+        demo._step = lambda: self.fail("Shutdown advanced the scene")
+
+        def place(placement):
+            self.assertEqual(placement.cube_id, "last")
+            self.clock.now = 2.5  # An Inventory heartbeat is due at completion.
+            self.socket.quota = 13
+
+        demo.place_live_cube = place
+        return demo
+
+    def test_finite_run_drains_partial_inventory_and_final_robot_state_in_order(self):
+        demo = self.finite_demo()
+        console = io.StringIO()
+
+        def wait_for_write(readable, writable, exceptional, timeout):
+            self.assertEqual(len(self.socket.outgoing), 13)
+            self.assertNotIn("live complete", console.getvalue())
+            self.assertGreater(timeout, 0)
+            self.socket.quota = None
+            return [], [self.socket], []
+
+        with redirect_stdout(console), patch("cube_stack_stream.select.select",
+                                             side_effect=wait_for_write), patch.object(
+                self.client, "pump", wraps=self.client.pump) as pump:
+            demo.run_live(self.queue, self.client, max_cubes=1)
+        self.assertGreater(len(self.socket.outgoing), 13, "Final output stayed partial")
+        frames = self.socket.frames()
+        self.assertEqual([header["stream"] for header, _ in frames],
+                         ["CubeStack/Inventory", "CubeStack/RobotState"])
+        self.assertEqual(frames[1][1]["cubes"][0]["piece_id"], "last")
+        self.assertIn("live complete", console.getvalue())
+        self.assertEqual(pump.call_count, 1, "Shutdown must not pump again")
+
+    def test_finite_run_fails_when_final_output_cannot_be_flushed_in_time(self):
+        demo = self.finite_demo()
+        console = io.StringIO()
+        with redirect_stdout(console), patch("cube_stack_stream.select.select",
+                                             return_value=([], [], [])):
+            with self.assertRaises(TimeoutError):
+                demo.run_live(self.queue, self.client, max_cubes=1)
+        self.assertNotIn("live complete", console.getvalue())
+
+    def test_finite_run_fails_when_connection_breaks_during_final_output(self):
+        demo = self.finite_demo()
+        console = io.StringIO()
+
+        def disconnect(readable, writable, exceptional, timeout):
+            self.socket.send = lambda data: 0
+            return [], [self.socket], []
+
+        with redirect_stdout(console), patch("cube_stack_stream.select.select",
+                                             side_effect=disconnect):
+            with self.assertRaises(OSError):
+                demo.run_live(self.queue, self.client, max_cubes=1)
+        self.assertNotIn("live complete", console.getvalue())
 
     def test_receive_only_has_no_protocol_four_output_even_with_other_owner(self):
         self.queue = LiveMapQueue(receive_only=True, report=lambda _: None)

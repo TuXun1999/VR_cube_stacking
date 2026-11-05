@@ -1082,10 +1082,14 @@ class ColorCubeDemo:
                     if command.kind == "reset" and queue.inventory_limited:
                         queue.mark_inventory_ready()
                     self._sample_physical_state(queue)
+                    if max_cubes and queue.completed_count >= max_cubes:
+                        break
                     client.publish_robot_state()
                 except ResetRequested:
                     self.carried_block = self.carried_tool = self.carried_quaternion = self.carried_tool_to_piece = None
                     queue.cancel_active_for_reset()
+            if max_cubes:
+                client.publish_robot_state(final=True)
         except BaseException as error:
             queue.fail_active(str(error) or type(error).__name__)
             self.carried_block = self.carried_tool = self.carried_quaternion = self.carried_tool_to_piece = None

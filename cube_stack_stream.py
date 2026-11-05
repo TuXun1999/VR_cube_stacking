@@ -23,6 +23,7 @@ from cube_stack_layout import (
 from cube_stack_piece_geometry import members_at_pose
 
 MAX_FRAME_BYTES = 64 * 1024 * 1024
+FINAL_STATUS_TIMEOUT = 2.0
 
 
 class ProtocolError(ValueError):
@@ -558,20 +559,45 @@ class LiveStreamClient:
                     return
                 self._received_map_on_connection = True
 
-    def publish_robot_state(self):
-        """Generate actual completed state at an outer robot-loop boundary."""
+    def publish_robot_state(self, *, final=False):
+        """Publish completed state, draining the writer for a finite run's final result."""
+        require_state = final and self.queue.protocol_version in (2, 3, 4)
         if not self._received_map_on_connection or self.queue.halted:
+            if require_state:
+                raise ConnectionError("Cannot send final RobotState without a live table connection")
             return
         now = self.clock()
         try:
+            state = self.queue.robot_state()
+            if require_state and state is None:
+                raise ProtocolError("Final RobotState is unavailable")
             self._enqueue("Inventory", self.queue.inventory_state(), now)
-            self._enqueue("RobotState", self.queue.robot_state(), now)
+            self._enqueue("RobotState", state, now)
             self._flush_output(now)
+            if final:
+                self._drain_output(now + FINAL_STATUS_TIMEOUT)
         except ProtocolError as error:
+            if final:
+                raise
             self.queue.halt(error)
             self.close()
         except OSError as error:
+            if final:
+                raise
             self._disconnected(str(error))
+
+    def _drain_output(self, deadline):
+        """Wait only for write readiness, without processing new maps or ticking discovery."""
+        while self._partial_frame or self._waiting:
+            remaining = deadline - self.clock()
+            if remaining <= 0:
+                raise TimeoutError("Timed out sending final RobotState to the table")
+            _, writable, exceptional = select.select([], [self.socket], [self.socket], remaining)
+            if exceptional:
+                raise ConnectionError("Table connection failed while sending final RobotState")
+            if not writable:
+                raise TimeoutError("Timed out sending final RobotState to the table")
+            self._flush_output(self.clock())
 
     def _enqueue(self, stream, state, now):
         if state is None:
