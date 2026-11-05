@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from cube_stack_discovery import InventoryDiscovery
-from cube_stack_stream import LiveMapQueue, LiveStreamClient
+from cube_stack_stream import FrameDecoder, LiveMapQueue, LiveStreamClient, ProtocolError
 from test_live_stream import header
 from test_piece_stream import piece_map
 from vr_json_cube_stacking import ColorCubeDemo, live_main, parse_args
@@ -184,6 +184,14 @@ class InventoryStreamTests(unittest.TestCase):
                          dict(FIXTURE["two_red_singles"], inventory_revision=3))
         self.client.publish_robot_state()
         self.assertEqual(self.socket.frames()[0][1], FIXTURE["empty_robot_state"])
+
+    def test_grant_producer_id_matches_table_utf8_byte_limit_and_control_rules(self):
+        for owner in (None, "a" * 128, "é" * 64):
+            with self.subTest(owner=owner):
+                self.assertEqual(len(FrameDecoder().feed(wire_map(inventory_map(), owner))), 1)
+        for owner in ("", "é" * 65, "\ud800", "a\x00b", "\x1f", "\x7f", "\x85"):
+            with self.subTest(owner=owner), self.assertRaises(ProtocolError):
+                FrameDecoder().feed(wire_map(inventory_map(), owner))
 
     def test_standby_ignores_other_producers_stock_then_registers_new_generation(self):
         self.discovery = InventoryDiscovery(2, clock=self.clock, rng=RedSingles())

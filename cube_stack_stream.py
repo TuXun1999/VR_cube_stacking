@@ -23,6 +23,7 @@ from cube_stack_layout import (
 from cube_stack_piece_geometry import members_at_pose
 
 MAX_FRAME_BYTES = 64 * 1024 * 1024
+MAX_PRODUCER_ID_BYTES = 128
 FINAL_STATUS_TIMEOUT = 2.0
 
 
@@ -43,6 +44,17 @@ def _json_object(encoded, description):
     if not isinstance(value, dict):
         raise ProtocolError(f"{description} must be a JSON object")
     return value
+
+
+def _valid_producer_id(value):
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_PRODUCER_ID_BYTES:
+        return False
+    try:
+        return (len(value.encode("utf-8")) <= MAX_PRODUCER_ID_BYTES
+                and all(not (ord(character) < 32 or 127 <= ord(character) <= 159)
+                        for character in value))
+    except UnicodeEncodeError:
+        return False
 
 
 def validate_header(header):
@@ -70,8 +82,8 @@ def validate_header(header):
     if metadata["protocol_version"] == 4:
         owner = metadata.get("inventory_producer_id")
         if ("inventory_producer_id" not in metadata or
-                (owner is not None and (not isinstance(owner, str) or not owner))):
-            raise ProtocolError("metadata inventory_producer_id must be null or a nonempty string")
+                (owner is not None and not _valid_producer_id(owner))):
+            raise ProtocolError("metadata inventory_producer_id must be null or a valid producer ID")
     return metadata
 
 
