@@ -489,7 +489,13 @@ class LiveScenePlanner:
                         continue
                     self._resolve_obstruction(cube_id, desired, {placement.cube_id}, deferred)
                 supplies = [item for item in self.pool_cubes.values()
-                            if item.color == placement.color_name and item.length == placement.length and item.cube_id is None]
+                            if item.color == placement.color_name and item.length == placement.length]
+                if getattr(self.live_queue, "inventory_limited", False):
+                    # Protocol 4: only discovered bodies exist for the robot. A
+                    # misplaced piece keeps its body (cube_id) like any placed one.
+                    revealed = self.live_queue.discovery.count(placement.color_name, placement.length)
+                    supplies = supplies[:revealed]
+                supplies = [item for item in supplies if item.cube_id is None]
                 if not supplies:
                     raise RuntimeError(f"No reusable {placement.color_name} supply piece of length {placement.length}")
                 side = self._supply_side(placement.position)

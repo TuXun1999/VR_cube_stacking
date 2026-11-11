@@ -211,6 +211,12 @@ same way. A backend module supplies `BACKEND_DESCRIPTION`,
 `DEFAULT_POOL_PER_COLOR`, `add_backend_arguments(parser)` and
 `build_backend(layout, args)`, and is registered in `robot_receiver.BACKENDS`.
 
+Discovered inventory (protocol 4, see below) is simulated by the shared
+receiver, not by a backend, so `--discovery-interval` and `--discovery-seed`
+work with every `--sim`. The receiver builds the backend only once the table has
+granted it the inventory, sets `args.inventory_limited`, and homes the robot
+through the backend's `_initialize_poses()` before reporting readiness.
+
 ### Test any backend without OpenUp
 
 `tools/fake_table_publisher.py` plays OpenUp's part: it publishes a script of
@@ -224,7 +230,8 @@ python tools/fake_table_publisher.py --port 9036
 python -u robot_receiver.py --sim toyblocks --live --host 127.0.0.1 --port 9036
 ```
 
-It exits 0 when every step is confirmed and 1 on a step timeout.
+It exits 0 when every step is confirmed and 1 on a step timeout. It speaks
+protocol 3 only, so it does not exercise discovered inventory.
 
 ## ToyBlocks backend
 
@@ -283,6 +290,11 @@ ToyBlocks' browser 3D viewer (viser, port 8080), which needs no Isaac window.
   exact target so OpenUp's 1e-5 check confirms it. A
   piece that does not stay put (an overhang, for example) is retried, then the
   session halts with `unstable: ...`.
+- **Discovered inventory.** Protocol 4 works as with Genesis, because the
+  receiver simulates discovery. The backend never reports misplaced pieces: an
+  unreachable or unstable piece halts the session as described above. Discovery
+  with ToyBlocks has been checked only through the shared receiver's tests, not
+  on Isaac Sim.
 - **Not supported yet:** `--record`, `--physical` (always physical), and
   offline JSON replay.
 
@@ -290,8 +302,9 @@ ToyBlocks' browser 3D viewer (viser, port 8080), which needs no Isaac window.
 
 Both OpenUp modes use the same robot receiver: the computer-only desktop
 window, or a touch table with a Quest headset. Choose **one publisher** for a
-simulation session. Start with an empty construction and wait for the receiver's
-`ready` message before adding cubes.
+simulation session and one controller. Start with an empty construction and
+watch the OpenUp palette for available pieces. A configured robot port selects
+discovered inventory by default.
 
 The commands below use these local checkout locations:
 
@@ -356,8 +369,10 @@ python3 -u vr_json_cube_stacking.py --live --host 127.0.0.1 --port 9036 --pool-p
 ```
 
 The receiver waits for the first map, including an empty table, builds Genesis
-once, and prints `ready` after scene initialization. It prebuilds 30 reusable
-8 cm cube entities per color. The robot's workspace table displays the same
+once, and prints `ready` after scene creation. In limited mode it waits for the
+table's ownership grant before initializing arm poses or running commands.
+The scene prebuilds reusable bodies for each color and length. The robot's
+workspace table displays the same
 bundled island map as OpenUp Cube Stack, with matching orientation and the
 left 12% palette margin. The map also appears during offline JSON replay.
 Each new cube appears on a staging surface
@@ -372,12 +387,20 @@ Version-3 racks use long cells aligned with table depth, with two columns per
 side on the default table. Whole-piece footprints and actual IK determine which
 slots are available. Full or unreachable storage fails explicitly. Returned
 pieces supply later placements of the same color and length.
-`--pool-per-color` counts constituent cubes: a double uses two units and a triple
-three. Bodies for each color and length are created before the scene is built. The robot uncovers buried objects before
-picking them.
+`--pool-per-color` counts constituent cubes. A double uses two units and a triple
+uses three. In limited mode the receiver simulates finding one eligible color and
+size every two seconds after local initialization, whichever `--sim` runs. Set `--discovery-interval SEC`
+to a positive finite value and use `--discovery-seed N` for repeatable choices.
+Discovery continues during normal operation and pauses when the controller is
+disconnected, ungranted, resetting, or halted. It reveals reusable capacity
+without moving pieces. Returned pieces refill the matching available bin.
+The robot uncovers buried objects before picking them.
 
 Click the active OpenUp palette color repeatedly to cycle **1 -> 2 -> 3 -> 1**.
-Changing color resets the next size to one. Doubles and triples are permanently
+Changing color recalls that color's last size. In limited mode a placement
+consumes one whole piece in the selected color and size. Moves preserve its
+reservation. A committed deletion releases stock after the robot confirms return.
+Doubles and triples are permanently
 glued: one rigid body, one center grasp across the 8 cm short side, and one
 whole-piece robot command. Wrist yaw follows pickup/destination orientation;
 kinematic carrying preserves the measured tool-to-piece transform. Selecting
@@ -450,6 +473,24 @@ gets one new attempt. Pieces planned around a misplaced piece leave it where it
 lies. A deleted piece that misses its staging slot is teleported to the parked
 pool (`recovered: <id> ...`) and the deletion completes.
 
+**With discovered inventory (protocol 4).** `--physical` and discovery work
+together: the receiver first registers, waits for the grant and discovers
+stock, then attempts each placement once as above. The misplaced keys are the
+same under protocols 3 and 4; in protocol 4 the RobotState that carries them
+also carries `producer_id`. A misplaced piece is still a piece in use. It keeps
+its body and counts against its color and size's discovered stock exactly like
+a placed piece, until OpenUp deletes it (the robot returns it) or the session
+resets. A reset clears the misplaced records together with the discovered
+stock. A standby controller without the grant does not check `"misplaced": true`
+flags, because they describe the granted controller's pieces. A map that needs
+more pieces than were discovered is a protocol error, not a failed attempt: the
+receiver prints `rejected: HALTED: <color> length <n> discovered stock
+exhausted ...` and never `unplaced:`. A live session with discovery and physics:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -u robot_receiver.py --sim genesis --live --physical --pool-per-color 4 --host 127.0.0.1 --port 9036
+```
+
 The publisher sends complete `CubeStack/Map` snapshots after edits and every
 500 ms while subscribed. New cubes may be added while the robot is working.
 Moving the desktop camera and choosing the color of future cubes are supported.
@@ -461,8 +502,12 @@ seconds to confirm. Alternatively press and release **F6 twice** within three
 seconds on the OpenUp computer. Reset clears OpenUp's cubes, selection and
 construction transform, restores the blue palette choice, cancels robot work
 at the next simulation step, resets the reusable supply, and homes both arms.
-The Genesis scene remains built and connected; headset/table calibration and
-map configuration are preserved. You can start another construction immediately.
+The Genesis scene remains built and connected, and headset/table calibration
+and map configuration are preserved. In limited mode the table clears stock
+and ownership on reset. The controller registers and waits for a new grant
+before homing, then resumes discovery from zero stock. To replace a controller,
+stop the old process before resetting the table and starting its replacement.
+The first valid registration in the new generation wins.
 The existing **R** key still resets only the desktop camera.
 
 Use the existing `--headless`, `--speed`, `--record`, `--fps`, and `--physical`
@@ -476,7 +521,9 @@ flags with `--live`. For a bounded headless run:
 continuously. `--timeout SEC` limits the initial wait for table metadata and
 does not interrupt a trajectory. Ctrl+C ends the session. A separate
 receive-only diagnostic exercises the same real decoding, validation, pool
-reservation, and queue acceptance without importing Genesis:
+reservation, and queue acceptance without importing Genesis. Start OpenUp with
+`--set /cube_stack/inventory_mode=unlimited` and a configured robot port for this
+placement diagnostic.
 
 ```powershell
 .\.venv\Scripts\python.exe vr_json_cube_stacking.py --receive-only --host 127.0.0.1 --port 9036 --max-cubes 3 --timeout 20
@@ -484,21 +531,37 @@ reservation, and queue acceptance without importing Genesis:
 
 Receive-only needs NumPy and Python but does not need Genesis. It exits with
 status 0 once N cubes have been accepted, and reports `completed=0` because
-no robot ran. Its timeout covers the entire diagnostic. A timeout, malformed
+no robot ran. Receive-only sends neither inventory nor completion feedback.
+Its timeout covers the entire diagnostic. A timeout, malformed
 message, pool exhaustion, or rejected map exits with status 1. Omitting both
 limits keeps receiving until Ctrl+C.
 
 The wire format is two uint32 little-endian length-prefixed blocks: a JSON
 header followed by the UTF-8 version-3 `openup.cube_stack.map` payload. The header
 uses `stream: CubeStack/Map`, `content_type: application/json`, a matching
-`payload_bytes`, and a **string** containing JSON metadata with
-`protocol_version: 3` and a per-table-process `session_id`. Each cube carries a
+`payload_bytes`, and a **string** containing JSON metadata with a
+per-table-process `session_id`. OpenUp chooses protocol 4 for limited inventory
+and protocol 3 for unlimited mode. Each cube carries a
 stable string `id`, `piece_id`, `piece_index`, and declared `piece_size` (1-3).
 Every snapshot must contain each complete rigid group. The map carries a monotonic `revision` and explicit
 `reset_generation`. The generation survives missed intermediate reset maps,
 including a reset immediately followed by a new placement. Each block is
 limited to 64 MiB. The original table-local positions and scaled row-major
 `object_to_table` matrices use the same parser as offline file replay.
+
+In protocol 4, the controller sends a zero, unready `CubeStack/Inventory`
+registration at inventory revision zero. The table advertises
+`inventory_producer_id` in Map metadata. The controller checks that grant
+even on a repeat map revision. A grant permits initialization and reset
+motion. The controller then reports readiness and cumulative discovery counts
+for sizes 1, 2, and 3 in each color. It publishes changes and a 500 ms
+inventory heartbeat independently of map edits. RobotState adds `producer_id`
+and shares a serialized writer with Inventory. The controller resumes on
+same-process reconnect by sending current Inventory before completion feedback.
+Once the newer socket registers, the table fences out the older socket.
+Producer IDs use 1–128 UTF-8 bytes and exclude C0, DEL, and C1 controls.
+The full controller contract is in `openup_apps/cube_stack/README.md` in the
+matching OpenUp checkout, under **Protocol 4 for inventory controllers**.
 
 Transport failures retry without clearing accepted work. Table dimensions and
 cube colors remain fixed within a generation. Changing table metadata,
@@ -531,9 +594,12 @@ for add/move/delete/reset in one Genesis scene:
 .\.venv\Scripts\python.exe -X utf8 -u verify_live_edits.py
 ```
 
-Pass `--record outputs/live-edits.mp4` to retain a video. The OpenUp repository's
-`openup_apps/cube_stack/verify_simulation.py` additionally verifies the actual
-C++ publisher and this receiver over TCP, with optional `--robot` integration.
+Pass `--record outputs/live-edits.mp4` to retain a video. OpenUp's
+`openup_apps/cube_stack/verify_discovery.py` drives its C++ table and this
+Genesis controller together over TCP. It checks mixed-piece discovery,
+placement, a whole-piece return and reuse, and reset followed by rediscovery.
+Its existing `verify_simulation.py` covers unlimited-mode behavior over TCP,
+with optional `--robot` integration.
 
 ## Third-party robot assets
 

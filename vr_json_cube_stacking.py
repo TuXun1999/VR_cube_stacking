@@ -1,9 +1,11 @@
 import argparse
 from dataclasses import dataclass, replace
+import math
 from pathlib import Path
 
 import numpy as np
 
+from cube_stack_discovery import DEFAULT_INTERVAL
 from cube_stack_layout import (
     CubePlacement, PiecePlacement, TableLayout, as_piece, load_table_layout, parse_table_layout,
     quaternion_to_rotation, rotation_matrix_to_quaternion,
@@ -172,6 +174,8 @@ class DemoOptions:
     live: bool = False
     pool_per_color: int = 30
     grasp: str = "carry"  # --physical only: "carry" (pin, then release) or "friction"
+    # Protocol 4: the arms stay unhomed until the table grants this controller.
+    inventory_limited: bool = False
 
     def validate(self):
         if self.grasp not in ("carry", "friction"):
@@ -240,7 +244,8 @@ class ColorCubeDemo(LiveScenePlanner):
 
         self._configure_arm(self.left_arm)
         self._configure_arm(self.right_arm)
-        self._initialize_poses()
+        if not options.inventory_limited:
+            self._initialize_poses()
 
     @property
     def _carries_kinematically(self):
@@ -469,8 +474,9 @@ class ColorCubeDemo(LiveScenePlanner):
         self.scene.step()
 
     def _step(self):
-        if self.live_client is not None:
-            pump_and_check(self.live_client, getattr(self, "live_queue", None))
+        if (self.live_client is not None
+                and not pump_and_check(self.live_client, getattr(self, "live_queue", None))):
+            return  # protocol 4: idle without the inventory grant
         self.scene.step()
         self.step_count += 1
         if self.carried_block is not None:
@@ -942,17 +948,20 @@ def main(
 
 def live_main(host="127.0.0.1", port=9036, pool_per_color=30, receive_only=False,
               max_cubes=0, timeout=0, show_viewer=True, record_path=None,
-              video_fps=30, speed=1.25, physical=False, grasp="carry"):
-    def build_backend(layout):
+              video_fps=30, speed=1.25, physical=False, grasp="carry",
+              discovery_interval=DEFAULT_INTERVAL, discovery_seed=None):
+    def build_backend(layout, inventory_limited=False):
         return ColorCubeDemo(DemoOptions(
             layout=layout, live=True, pool_per_color=pool_per_color,
             show_viewer=show_viewer,
             record_path=Path(record_path).expanduser() if record_path is not None else None,
             video_fps=video_fps, speed=speed, physical=physical, grasp=grasp,
+            inventory_limited=inventory_limited,
         ))
 
     return _receiver_live_main(build_backend, host=host, port=port, pool_per_color=pool_per_color,
-                               receive_only=receive_only, max_cubes=max_cubes, timeout=timeout)
+                               receive_only=receive_only, max_cubes=max_cubes, timeout=timeout,
+                               discovery_interval=discovery_interval, discovery_seed=discovery_seed)
 
 
 # -- robot_receiver.py backend interface ---------------------------------------------
@@ -980,13 +989,18 @@ GRASP_HELP = ("with --physical: 'carry' pins the piece to the tool and releases 
 
 
 def build_backend(layout, args):
-    """Build the Genesis receiver for the first live map."""
+    """Build the Genesis receiver for the first live map.
+
+    ``args.inventory_limited`` (protocol 4) defers homing the arms until
+    ``run_live`` holds the table's inventory grant.
+    """
     return ColorCubeDemo(DemoOptions(
         layout=layout, live=True, pool_per_color=args.pool_per_color,
         show_viewer=not args.headless,
         record_path=Path(args.record).expanduser() if args.record is not None else None,
         video_fps=args.fps, speed=args.speed, physical=args.physical,
         grasp=getattr(args, "grasp", "carry"),
+        inventory_limited=getattr(args, "inventory_limited", False),
     ))
 
 
@@ -1039,11 +1053,16 @@ def parse_args(argv=None):
     parser.add_argument("--host", default="127.0.0.1", help="OpenUp table host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=9036, help="OpenUp simulation stream port (default: 9036)")
     parser.add_argument("--pool-per-color", type=int, default=30, help="prebuilt 8 cm cubes per color (default: 30)")
+    parser.add_argument("--discovery-interval", type=float, default=DEFAULT_INTERVAL,
+                        help="seconds between simulated discoveries (default: 2.0)")
+    parser.add_argument("--discovery-seed", type=int, help="seed for repeatable simulated discoveries")
     parser.add_argument("--max-cubes", type=int, default=0, help="stop after N completed live placements or accepted receive-only cubes (0: continuous)")
-    parser.add_argument("--timeout", type=float, default=0, help="seconds to wait for startup metadata or receive-only target count (0: unlimited; never interrupts motion)")
+    parser.add_argument("--timeout", type=float, default=0, help="seconds to wait for startup metadata, inventory grant, or receive-only target count (0: unlimited)")
     args = parser.parse_args(argv)
     if not 0 < args.port < 65536 or args.pool_per_color <= 0 or args.max_cubes < 0 or args.timeout < 0:
         parser.error("port must be 1..65535, pool-per-color positive, max-cubes and timeout nonnegative")
+    if not math.isfinite(args.discovery_interval) or args.discovery_interval <= 0:
+        parser.error("discovery-interval must be positive and finite")
     return args
 
 
@@ -1061,7 +1080,8 @@ if __name__ == "__main__":
         if args.live or args.receive_only:
             live_main(host=args.host, port=args.port, pool_per_color=args.pool_per_color,
                       receive_only=args.receive_only, max_cubes=args.max_cubes,
-                      timeout=args.timeout, **options)
+                      timeout=args.timeout, discovery_interval=args.discovery_interval,
+                      discovery_seed=args.discovery_seed, **options)
         else:
             main(map_path=args.map_path, **options)
     except KeyboardInterrupt:

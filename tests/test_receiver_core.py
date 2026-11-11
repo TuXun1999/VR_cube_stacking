@@ -34,7 +34,7 @@ class ScriptedClient:
         data = self.maps.pop(0)
         self.queue.accept(header(data), data)
 
-    def publish_robot_state(self):
+    def publish_robot_state(self, final=False):
         state = self.queue.robot_state()
         if state is not None:
             self.published.append(state)
