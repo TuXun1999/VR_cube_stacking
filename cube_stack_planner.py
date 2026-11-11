@@ -21,6 +21,14 @@ It never calls a physics engine. A backend mixes it in and provides these hooks:
 The backend also sets ``layout``, ``options`` (``live``, ``pool_per_color``,
 ``physical``, ``speed``), ``live_client``, ``live_queue`` and the ``carried_*``
 attributes before calling ``_setup_live_pool()``.
+
+A backend that sets ``reports_misplaced`` attempts every placement once and lets
+physics decide. Its entities additionally provide ``moving()`` (still in motion)
+and ``rebase()`` (adopt the measured pose once the body has left the one it
+reports); see ``vr_json_cube_stacking.PhysicalBlock``. The planner then records
+pieces that missed their target (``"unstable"``) or were knocked off it later
+(``"disturbed"``) in ``live_queue.misplaced``, never relocates them, and returns a
+deleted piece that missed its staging slot to the parked pool instead of halting.
 """
 from dataclasses import dataclass, replace
 
@@ -31,6 +39,7 @@ from cube_stack_layout import (
     quaternion_to_rotation,
 )
 from cube_stack_piece_geometry import footprints_overlap, members_at_pose
+from cube_stack_receiver import TransferUnreachable
 from cube_stack_staging import StagingArea
 
 SPAWN_SETTLE_STEPS = 20
@@ -41,6 +50,16 @@ def to_numpy(value):
     if hasattr(value, "detach"):
         value = value.detach().cpu().numpy()
     return np.asarray(value)
+
+
+def upright_quaternion(quaternion):
+    """The yaw-only rotation nearest to ``quaternion`` (scalar-first)."""
+    rotation = quaternion_to_rotation(quaternion)
+    # Use whichever of the body's x and y axes lies flatter (a tipped cube may
+    # have its x axis pointing up); a quarter turn maps y back onto x.
+    column = 0 if abs(rotation[2, 0]) <= abs(rotation[2, 1]) else 1
+    yaw = np.arctan2(rotation[1, column], rotation[0, column]) - column * np.pi / 2
+    return (float(np.cos(yaw / 2)), 0.0, 0.0, float(np.sin(yaw / 2)))
 
 
 @dataclass
@@ -59,6 +78,7 @@ class LiveScenePlanner:
     """Mix-in that plans live add/move/delete commands; see the module docstring."""
 
     spawn_settle_steps = SPAWN_SETTLE_STEPS
+    reports_misplaced = False
 
     # -- hooks every backend provides -------------------------------------------------
 
@@ -127,16 +147,41 @@ class LiveScenePlanner:
         return piece
 
     def _remember(self, placement):
-        placement = replace(as_piece(placement),
+        target = as_piece(placement)
+        placement = replace(target,
             position=tuple(float(v) for v in to_numpy(self.blocks[placement.cube_id].get_pos())),
             quaternion=tuple(float(v) for v in to_numpy(self.blocks[placement.cube_id].get_quat())))
         self.current_placements[placement.cube_id] = placement
         self.placed_placements = list(self.current_placements.values())
         if self.live_queue is not None and hasattr(self.live_queue, "realized"):
             self.live_queue.realized[placement.cube_id] = placement
+        # Only an attempt at a requested pose can miss; staging is bookkeeping.
+        if (self.reports_misplaced and not self._staged(placement.cube_id)
+                and not placements_share_pose(placement, target)):
+            self._mark_misplaced(placement.cube_id, "unstable", target)
+
+    def _staged(self, cube_id):
+        item = self._pool_cube(cube_id) if hasattr(self, "pool_cubes") else None
+        return item is not None and item.staging_slot is not None
+
+    def _mark_misplaced(self, cube_id, reason, target=None, queue=None):
+        queue = queue if queue is not None else self.live_queue
+        if queue is not None and hasattr(queue, "mark_misplaced"):
+            queue.mark_misplaced(cube_id, reason, target)
+
+    def _is_misplaced(self, cube_id):
+        """Whether the planner must leave this piece where physics put it."""
+        return (self.reports_misplaced and self.live_queue is not None
+                and cube_id in getattr(self.live_queue, "misplaced", {}))
+
+    def _bodies_at_rest(self):
+        return not any(getattr(block, "moving", lambda: False)() for block in self.blocks.values())
 
     def _sample_physical_state(self, queue):
         """Replace command targets with measured bodies at a safe boundary."""
+        if self.reports_misplaced:
+            self._sample_resting_state(queue)
+            return
         self.current_placements = {
             cube_id: replace(placement,
                              position=tuple(float(v) for v in to_numpy(self.blocks[cube_id].get_pos())),
@@ -146,6 +191,29 @@ class LiveScenePlanner:
         self.placed_placements = list(self.current_placements.values())
         queue.realized = dict(self.current_placements)
 
+    def _sample_resting_state(self, queue):
+        """Adopt where bodies came to rest; mark pieces knocked off their pose.
+
+        While anything still moves, the last resting poses stay in force, so a
+        report never shows a body mid-fall and a toppling stack is judged once
+        it has settled.
+        """
+        if self._bodies_at_rest():
+            for cube_id, previous in list(self.current_placements.items()):
+                block = self.blocks[cube_id]
+                if hasattr(block, "rebase"):
+                    block.rebase()
+                now = replace(previous,
+                              position=tuple(float(v) for v in to_numpy(block.get_pos())),
+                              quaternion=tuple(float(v) for v in to_numpy(block.get_quat())))
+                self.current_placements[cube_id] = now
+                if not self._staged(cube_id) and not placements_share_pose(now, previous):
+                    # Recorded only if it had reached its requested pose; a piece
+                    # still owed a move simply starts that move from here.
+                    self._mark_misplaced(cube_id, "disturbed", previous, queue=queue)
+            self.placed_placements = list(self.current_placements.values())
+        queue.realized = dict(self.current_placements)
+
     def _pool_cube(self, cube_id):
         return next((item for item in self.pool_cubes.values() if item.cube_id == cube_id), None)
 
@@ -153,6 +221,8 @@ class LiveScenePlanner:
         template = item.piece or as_piece(CubePlacement(item.cube_id or item.key, item.color,
                                                        (0, 0, 0), (0, 0, 0), (1, 0, 0, 0)))
         quaternion = slot.quaternion if self.staging.max_piece_length > 1 else tuple(to_numpy(item.block.get_quat()))
+        if self.reports_misplaced:
+            quaternion = upright_quaternion(quaternion)  # a tipped-over piece is stored upright
         return replace(template, position=slot.position, quaternion=quaternion)
 
     def _reserve_staging(self, item, side, destination=None, **kwargs):
@@ -193,11 +263,15 @@ class LiveScenePlanner:
 
     def _detach_returned_cube(self, cube_id):
         item = self._pool_cube(cube_id)
-        if item is not None and self.options.physical:
+        if item is not None and (self.options.physical or self.reports_misplaced):
             actual = to_numpy(item.block.get_pos())
             if (item.staging_slot is None or
                     np.linalg.norm(actual - item.staging_slot.position) > TARGET_CUBE_SIZE / 8):
-                raise RuntimeError(f"Physical return did not remove {cube_id} to staging")
+                if not self.reports_misplaced:
+                    raise RuntimeError(f"Physical return did not remove {cube_id} to staging")
+                self._park_pool_cube(item)
+                print(f"recovered: {cube_id} missed its staging slot; parked with the unused pool",
+                      flush=True)
         if item is not None:
             item.cube_id = None
         self.blocks.pop(cube_id, None)
@@ -205,6 +279,18 @@ class LiveScenePlanner:
         self.placed_placements = list(self.current_placements.values())
         if self.live_queue is not None and hasattr(self.live_queue, "realized"):
             self.live_queue.realized.pop(cube_id, None)
+
+    def _park_pool_cube(self, item):
+        """Teleport a pool body back to its parked spot and free its staging slot."""
+        if item.staging_slot is not None:
+            stack = self.staging.stacks[item.staging_slot.side, item.staging_slot.lane,
+                                        item.staging_slot.column]
+            if item.key in stack:
+                stack.remove(item.key)
+            self.staging.slots.pop(item.key, None)
+            item.staging_slot = None
+        item.block.set_pos(item.parked_position, zero_velocity=True)
+        item.block.set_quat((1, 0, 0, 0), zero_velocity=True)
 
     def _body_piece(self, cube_id):
         template = self.current_placements.get(cube_id)
@@ -219,7 +305,7 @@ class LiveScenePlanner:
 
     def _destination_occupants(self, target):
         return {cube_id for cube_id in self.blocks
-                if (cube_id != target.cube_id
+                if (cube_id != target.cube_id and not self._is_misplaced(cube_id)
                     and abs(self._body_piece(cube_id).position[2] - target.position[2]) < TARGET_CUBE_SIZE - 1e-5
                     and footprints_overlap(target, self._body_piece(cube_id)))}
 
@@ -230,7 +316,7 @@ class LiveScenePlanner:
             for cube_id in affected:
                 source = self._body_piece(cube_id)
                 for other_id in self.blocks:
-                    if other_id in affected:
+                    if other_id in affected or self._is_misplaced(other_id):
                         continue
                     other = self._body_piece(other_id)
                     if (other.position[2] > source.position[2] + 1e-5
@@ -311,8 +397,24 @@ class LiveScenePlanner:
             self._remember(target)
         return True
 
+    def _keep_where_it_is(self, cube_id):
+        """Record an untouched piece's actual pose after an unreachable attempt."""
+        if self.reports_misplaced and cube_id in self.blocks:
+            piece = self._body_piece(cube_id)
+            self.current_placements[cube_id] = piece
+            self.placed_placements = list(self.current_placements.values())
+            if self.live_queue is not None and hasattr(self.live_queue, "realized"):
+                self.live_queue.realized[cube_id] = piece
+
     def move_live_cube(self, placement):
         """Pick the requested cube at its current pose and place it directly."""
+        try:
+            self._move_live_cube(placement)
+        except TransferUnreachable:
+            self._keep_where_it_is(placement.cube_id)
+            raise
+
+    def _move_live_cube(self, placement):
         placement = self._validate_piece(placement)
         current = self.current_placements.get(placement.cube_id)
         if current is not None and (as_piece(current).length != placement.length or current.color_name != placement.color_name):
@@ -339,7 +441,16 @@ class LiveScenePlanner:
         desired.pop(placement.cube_id, None)
         affected = self._stack_blockers({placement.cube_id})
         for cube_id in sorted(affected, key=lambda key: self.blocks[key].get_pos()[2], reverse=True):
-            self._stage_live_cube(cube_id)
+            try:
+                self._stage_live_cube(cube_id)
+            except TransferUnreachable:
+                if not self.reports_misplaced:
+                    raise
+                # Physics mode: a deletion always succeeds. An unreachable kept
+                # piece stays put; an unreachable deleted one leaves the scene below.
+                self.clear_carried()
+                if cube_id in desired:
+                    affected.discard(cube_id)
         for cube_id in affected - desired.keys():
             self._detach_returned_cube(cube_id)
         self._restore_ready_targets(affected, desired)
@@ -410,6 +521,9 @@ class LiveScenePlanner:
                 self._restore_ready_targets(deferred, desired)
                 for cube_id in deferred - desired.keys():
                     self._detach_returned_cube(cube_id)
+        except TransferUnreachable:
+            self._keep_where_it_is(placement.cube_id)
+            raise
         finally:
             # Never allow a failed partial move to keep moving a carried cube.
             self.clear_carried()

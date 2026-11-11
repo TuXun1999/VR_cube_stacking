@@ -158,7 +158,29 @@ Use free rigid bodies instead to test the design's physical stability:
 python3 vr_json_cube_stacking.py --physical
 ```
 
-The example's overhanging blue stack is expected to tip in physical mode.
+With `--physical` every piece is a free rigid body. The arm carries each piece
+pinned to its tool exactly as in kinematic mode, sets it down 1 mm above its
+target with zero velocity, opens the gripper and lets go; from then on contact
+physics alone decides where it ends up. The arms have no collision geometry in
+this mode, so they never nudge a piece. A carried piece still collides, so every
+arm move holds its final pose until the joints are within 0.005 rad (a fast
+`--speed` shortens trajectories below what the arm can track), the piece is
+pinned only once the tool has reached it, and it rises straight up to the
+transfer height, which clears every placed piece including one lying down or
+standing on end, before moving sideways. A piece that fell may be picked from
+any resting face; it is set down upright. After each release the simulation steps
+until every piece is still (at least 30 steps, then 10 consecutive steps below
+1 cm/s and 0.1 rad/s, giving up after 300 steps). A piece that rests within
+1 cm and 3 degrees of its target is reported exactly at the target; otherwise it
+is reported where it actually rests. The example's overhanging blue stack is
+expected to tip in physical mode. `--grasp friction` keeps the older,
+experimental behavior of holding the piece by finger friction (arms keep their
+collision geometry).
+
+Free bodies are expensive on the CPU backend: with both arms and 21 pool bodies
+a step runs at about 1.5x real time, but the default 30-per-color live pool
+(165 bodies) runs at about 0.03x. Use a small pool with live physics, for
+example `--pool-per-color 4`; the receiver warns above 6.
 Headless execution and video recording are also supported:
 
 ```bash
@@ -392,9 +414,41 @@ current target before confirming it. Missing IDs confirm removal, including
 births cancelled before the robot started them. Active trajectories and pending
 resets send no completion status; receive-only diagnostics send none at all.
 Reconnect replays the latest completed state without duplicating robot work.
-Experimental physical mode samples body positions and orientations at these
-boundaries, so missed targets remain unconfirmed. A failed physical return to
-staging halts before reporting the deleted ID as absent.
+
+#### Physical mode: one attempt, misplaced pieces
+
+With `--physical` (Genesis) the robot attempts each requested placement exactly
+once and never issues a corrective move. A piece that did not come to rest at
+its target, or that was later knocked off it (by a neighbour's placement, or a
+late topple), is reported at its actual rest pose with two extra per-cube keys,
+identical on every member of a glued piece:
+
+```json
+{"id": "cube_7", "color": "blue", "position": [0.1, 0.04, -0.15], "object_to_table": [...],
+ "piece_id": "piece_7", "piece_index": 0, "piece_size": 1,
+ "status": "misplaced", "reason": "unstable"}
+```
+
+`reason` is diagnostic: `unstable` (missed its target when released),
+`disturbed` (reached it, then moved more than 1 cm / 3 degrees once everything
+was still again) or `unreachable` (no arm could plan the transfer; the piece
+stays where it was and the receiver prints `unplaced: <id>: <reason>` instead of
+halting). The keys are absent for every other cube and in kinematic sessions.
+The status repeats on every heartbeat with a bit-identical pose until OpenUp
+gives the piece a new target, deletes it, or resets the session; nothing is
+reported while a body is still moving.
+
+OpenUp adopts the reported pose and echoes it in the next map with
+`"misplaced": true` on each cube of the piece (absent or exactly `true`). The
+receiver never moves a flagged piece, uses its own realized pose for it rather
+than the echoed numbers, and checks flagged cubes only against sanity bounds
+(|x|, |z| up to 10 m, centre at least -0.05 m) instead of the table edges. A flag
+for a piece this receiver never reported (for example after restarting the
+simulator under a running table) halts with a message asking for a session
+reset. Clearing the flag with an ordinary upright target is a new request and
+gets one new attempt. Pieces planned around a misplaced piece leave it where it
+lies. A deleted piece that misses its staging slot is teleported to the parked
+pool (`recovered: <id> ...`) and the deletion completes.
 
 The publisher sends complete `CubeStack/Map` snapshots after edits and every
 500 ms while subscribed. New cubes may be added while the robot is working.
@@ -458,7 +512,8 @@ Legacy protocol 1 publishers
 remain supported for additions only; update both projects for edit/reset support.
 Kinematic replay preserves the requested poses, including floating designs the
 editor permits. `--physical` separately enables free rigid bodies to assess
-grasp and stack stability; it has not been validated for these new edit paths.
+stack stability (see "Physical mode" above); there an unreachable transfer does
+not halt the session.
 
 ### Verify live edits
 

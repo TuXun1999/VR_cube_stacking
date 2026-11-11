@@ -301,6 +301,32 @@ class RobotStateSocketTests(unittest.TestCase):
         _, result = receive_state(self.peer)
         self.assertEqual(result["cubes"], [])
 
+    def test_misplaced_status_is_sent_on_every_heartbeat_until_retargeted(self):
+        data = snapshot(cube("a", x=.1))
+        self.connect(data)
+        command = self.queue.start_next()
+        self.queue.complete_active()
+        self.queue.realized["a"] = replace(command.placement, position=(.54, .3, .04))
+        self.queue.mark_misplaced("a", "unstable", command.placement)
+        with patch("cube_stack_stream.time.monotonic", return_value=100):
+            self.publish()
+        _, first = receive_state(self.peer)
+        self.assertEqual((first["cubes"][0]["status"], first["cubes"][0]["reason"]),
+                         ("misplaced", "unstable"))
+        np.testing.assert_allclose(first["cubes"][0]["position"], [.1875, .025, 0], atol=1e-12)
+        with patch("cube_stack_stream.time.monotonic", return_value=100.6):
+            self.publish()
+        _, second = receive_state(self.peer)
+        self.assertEqual(second, first)
+        moved = snapshot(cube("a", x=.2), revision=2)
+        self.assertGreater(self.queue.accept(header(moved), moved), 0)
+        self.assertEqual(self.queue.start_next().kind, "move")
+        self.queue.complete_active()
+        with patch("cube_stack_stream.time.monotonic", return_value=101.2):
+            self.publish()
+        _, third = receive_state(self.peer)
+        self.assertNotIn("status", third["cubes"][0])
+
     def test_physical_completion_reports_entity_pose_when_target_was_missed(self):
         self.connect(snapshot(cube("a", x=.1)))
         demo = ColorCubeDemo.__new__(ColorCubeDemo)

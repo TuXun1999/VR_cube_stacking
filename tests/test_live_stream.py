@@ -101,6 +101,17 @@ class LiveMapQueueTests(unittest.TestCase):
         self.queue.complete_active()
         return command
 
+    def test_flagged_misplaced_piece_keeps_realized_pose_without_commands(self):
+        self.accept(snapshot(cube("a")))
+        self.finish_next("add", "a")
+        realized = self.queue.realized["a"]
+        flagged = dict(cube("a", x=0.00000001), misplaced=True)  # a float round trip away
+        self.assertNotEqual(self.accept(snapshot(flagged, revision=2)), -1)
+        self.assertEqual(self.queue.pending_count, 0)
+        self.assertIsNone(self.queue.start_next())
+        self.assertIs(self.queue._desired()["a"], realized)
+        self.assertEqual(self.queue.robot_state()["cubes"][0]["status"], "misplaced")
+
     def test_completed_add_is_not_repeated_by_heartbeat_or_reconnect(self):
         data = snapshot(cube("a"))
         self.assertEqual(self.accept(data), 1)

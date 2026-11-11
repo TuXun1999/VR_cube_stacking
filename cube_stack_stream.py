@@ -103,6 +103,23 @@ class FrameDecoder:
         return frames
 
 
+@dataclass
+class MisplacedRecord:
+    """A piece that physics left away from its requested target.
+
+    ``target`` is the desired placement the attempt missed (None when the piece
+    had none). ``adopted`` turns true once OpenUp echoes the piece back with
+    ``"misplaced": true``; after that, any unflagged target is a new request.
+    """
+
+    reason: str
+    target: PiecePlacement | None = None
+    adopted: bool = False
+
+
+MISPLACED_REASONS = ("unstable", "disturbed", "unreachable")
+
+
 @dataclass(frozen=True)
 class LiveCommand:
     """One acknowledged robot operation; reset has no cube placement."""
@@ -124,6 +141,12 @@ class LiveMapQueue:
     which the next command catches up with the newest desired map. Reset is the
     explicit exception: the owner may cancel an interrupted command and return
     the entire pool to staging before acknowledging the reset.
+
+    ``misplaced`` holds pieces a physics backend reported away from their
+    target (``mark_misplaced``). They never get a corrective command; each is
+    reported with ``"status": "misplaced"`` until OpenUp gives it a new target,
+    deletes it, or resets the session. Pieces OpenUp flags ``"misplaced": true``
+    keep the pose this receiver realized, so they are never moved either.
     """
 
     def __init__(self, pool_per_color=30, report=print):
@@ -139,6 +162,7 @@ class LiveMapQueue:
         self.reset_generation = 0
         self._acknowledged_generation = 0
         self.realized = {}
+        self.misplaced = {}
         self._identities = {}
         self.reserved = Counter()
         self.active = None
@@ -228,6 +252,12 @@ class LiveMapQueue:
                 if count > self.pool_per_color:
                     raise ProtocolError(f"{color} pool exhausted: needs {count}, capacity {self.pool_per_color}")
             desired = {placement.cube_id: placement for placement in layout.pieces}
+            for piece in desired.values():
+                if piece.misplaced and (generation != self.reset_generation or self.reset_pending
+                                        or piece.cube_id not in self.realized):
+                    raise ProtocolError(
+                        f"Piece {piece.cube_id!r} is flagged misplaced but this simulator never "
+                        "reported it there; reset the Cube Stack session")
             previous_desired = self._desired()
             known = dict(previous_desired)
             if generation == self.reset_generation:
@@ -253,8 +283,9 @@ class LiveMapQueue:
                     for member in piece.members:
                         if member.cube_id in old_members and old_members[member.cube_id] != piece.cube_id:
                             raise ProtocolError(f"Member {member.cube_id!r} changed piece")
-            changed = sum(previous_desired.get(cube_id) != desired.get(cube_id)
-                          for cube_id in previous_desired.keys() | desired.keys())
+            effective = self._with_realized_poses(desired)
+            changed = sum(previous_desired.get(cube_id) != effective.get(cube_id)
+                          for cube_id in previous_desired.keys() | effective.keys())
             # No observable queue state changes until the whole snapshot passed.
             self.session_id = metadata["session_id"]
             self.protocol_version = protocol
@@ -263,9 +294,11 @@ class LiveMapQueue:
             self.revision = revision
             if generation != self.reset_generation:
                 self._identities.clear()
+                self.misplaced.clear()
             self._identities.update(desired)
             self.reset_generation = generation
             self.reserved = proposed
+            self._prune_misplaced(desired)
             self.report(f"accepted: session={self.session_id} revision={revision} reset_generation={generation} cubes={self.accepted_count} queued={self.pending_count} completed={self.completed_count}")
             return changed
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError) as error:
@@ -286,15 +319,66 @@ class LiveMapQueue:
         return self.active
 
     def _desired(self):
-        return {placement.cube_id: placement for placement in self.layout.pieces} if self.layout is not None else {}
+        if self.layout is None:
+            return {}
+        return self._with_realized_poses({placement.cube_id: placement for placement in self.layout.pieces})
+
+    def _with_realized_poses(self, desired):
+        """Substitute this receiver's own pose for every piece OpenUp flags misplaced.
+
+        OpenUp echoes the pose it adopted from RobotState; using the realized
+        placement itself avoids comparing it after a float round trip.
+        """
+        return {cube_id: (self.realized[cube_id] if piece.misplaced and cube_id in self.realized else piece)
+                for cube_id, piece in desired.items()}
+
+    def mark_misplaced(self, piece_id, reason, target=None):
+        """Record that physics left a piece away from ``target``; never retry it.
+
+        ``target`` is the placement the robot attempted (default: the current
+        desired one). Nothing is recorded when OpenUp has meanwhile deleted the
+        piece or asked for a different pose: that newer request is still owed.
+        Returns whether the piece is now recorded.
+        """
+        if reason not in MISPLACED_REASONS:
+            raise ValueError(f"Unknown misplaced reason {reason!r}")
+        if piece_id in self.misplaced:
+            return True
+        current = None
+        if self.layout is not None:
+            current = next((piece for piece in self.layout.pieces if piece.cube_id == piece_id), None)
+        if current is None:
+            return False
+        if (not current.misplaced and target is not None
+                and not placements_share_pose(current, as_piece(target))):
+            return False
+        self.misplaced[piece_id] = MisplacedRecord(reason, current, current.misplaced)
+        self.report(f"misplaced: {piece_id} ({reason})")
+        return True
+
+    def _prune_misplaced(self, desired):
+        """Forget records OpenUp replaced with a new target or deleted."""
+        for piece_id, record in list(self.misplaced.items()):
+            piece = desired.get(piece_id)
+            if piece is not None and piece.misplaced:
+                record.adopted = True
+            elif (piece is None or record.adopted or record.target is None
+                  or not placements_share_pose(piece, record.target)):
+                del self.misplaced[piece_id]
+        for piece_id, piece in desired.items():
+            if piece.misplaced and piece_id not in self.misplaced:
+                # OpenUp still holds a fall pose this receiver stopped reporting.
+                self.misplaced[piece_id] = MisplacedRecord("disturbed", piece, True)
 
     def _commands_for(self, realized):
         desired = self._desired()
         removed = [placement for cube_id, placement in realized.items() if cube_id not in desired]
+        # A misplaced piece is never corrected: the robot attempted it once.
         materialized = [placement for cube_id, placement in desired.items()
-                        if (cube_id not in realized or
-                            placement.color_name != realized[cube_id].color_name or
-                            not placements_share_pose(placement, realized[cube_id]))]
+                        if cube_id not in self.misplaced and not placement.misplaced
+                        and (cube_id not in realized or
+                             placement.color_name != realized[cube_id].color_name or
+                             not placements_share_pose(placement, realized[cube_id]))]
         removed.sort(key=lambda placement: -placement.position[2])
         # New support cubes and moves share one bottom-up order. Sorting keeps
         # the producer's order for equal-height targets regardless of kind.
@@ -325,6 +409,7 @@ class LiveMapQueue:
         self._apply_result(self.realized, command)
         if command.kind == "reset":
             self._acknowledged_generation = command.reset_generation
+            self.misplaced.clear()
             self.completed_count = 0
             self.completed_command_count = 0
         else:
@@ -366,6 +451,9 @@ class LiveMapQueue:
                 if self.protocol_version == 3:
                     cubes[-1].update(piece_id=placement.piece_id,
                                      piece_index=placement.piece_index, piece_size=placement.piece_size)
+                record = self.misplaced.get(piece.cube_id)
+                if record is not None:
+                    cubes[-1].update(status="misplaced", reason=record.reason)
         return {"session_id": self.session_id, "revision": self.revision,
                 "reset_generation": self._acknowledged_generation, "cubes": cubes}
 
@@ -376,6 +464,20 @@ class LiveMapQueue:
         if self.active is not None:
             self.report(f"cancelled: {self.active.kind} {self.active.cube_id} for reset")
         self.active = None
+
+    def fail_attempt(self, reason):
+        """End the active add or move without reaching its target, and keep running.
+
+        The piece stays wherever it is (the backend's realized pose, if any) and
+        is reported misplaced ("unreachable"), so it is not attempted again.
+        """
+        if self.active is None:
+            raise RuntimeError("No active command to fail")
+        command = self.active
+        self.report(f"unplaced: {command.cube_id}: {reason}")
+        self.active = None
+        if command.placement is not None and command.kind in ("add", "move"):
+            self.mark_misplaced(command.cube_id, "unreachable", command.placement)
 
     def fail_active(self, reason):
         cube_id = self.active.cube_id if self.active is not None else "initialization"

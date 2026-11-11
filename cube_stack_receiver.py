@@ -15,7 +15,11 @@ A backend (see ``cube_stack_planner.LiveScenePlanner``) provides:
 - ``_step()``: advance one simulation step, calling ``pump_and_check``;
 - ``_start_recording()`` and ``_stop_recording(settle=False)``;
 - ``clear_carried()``;
-- optionally ``idle_sleep`` (seconds to sleep between idle steps).
+- optionally ``idle_sleep`` (seconds to sleep between idle steps);
+- optionally ``reports_misplaced``: true for a physics backend that attempts each
+  placement once and reports where pieces really came to rest. Such a backend's
+  ``TransferUnreachable`` ends only the active command (``unplaced:``), not the
+  session.
 """
 from dataclasses import replace
 import math
@@ -28,6 +32,10 @@ from cube_stack_layout import quaternion_to_rotation
 
 class ResetRequested(Exception):
     """Unwind a trajectory at a simulation step for an explicit session reset."""
+
+
+class TransferUnreachable(RuntimeError):
+    """No robot plan reaches a transfer; raised before anything moves."""
 
 
 def pump_and_check(client, queue=None):
@@ -96,6 +104,15 @@ def run_live(backend, queue, client, max_cubes=0):
             except ResetRequested:
                 backend.clear_carried()
                 queue.cancel_active_for_reset()
+            except TransferUnreachable as error:
+                # A backend that reports misplaced pieces leaves an unreachable
+                # piece where it is and carries on; any other backend halts.
+                if not getattr(backend, "reports_misplaced", False):
+                    raise
+                backend.clear_carried()
+                queue.fail_attempt(str(error))
+                backend._sample_physical_state(queue)
+                client.publish_robot_state()
     except BaseException as error:
         queue.fail_active(str(error) or type(error).__name__)
         backend.clear_carried()

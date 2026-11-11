@@ -9,6 +9,9 @@ import numpy as np
 
 TARGET_CUBE_SIZE = 0.08
 WORKSPACE_TABLE_NEAR_X = 0.06
+# Sanity bounds (table-local metres) for a cube OpenUp flags "misplaced".
+MISPLACED_HORIZONTAL_LIMIT = 10.0
+MISPLACED_LOWEST_CENTER = -0.05
 # Right-handed table frame: right (+X) -> +Y, up (+Y) -> +Z,
 # and down-screen/toward the viewer (+Z) -> +X.
 VR_TO_GENESIS_AXES = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
@@ -29,6 +32,9 @@ class CubePlacement:
     piece_id: str = ""
     piece_index: int = 0
     piece_size: int = 1
+    # OpenUp adopted this cube's reported rest pose after a failed physical
+    # placement ("misplaced": true in the map); the robot must leave it alone.
+    misplaced: bool = False
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,7 @@ class PiecePlacement:
     source_position: tuple[float, float, float]
     position: tuple[float, float, float]
     quaternion: tuple[float, float, float, float]
+    misplaced: bool = False
 
     @property
     def cube_id(self):
@@ -62,7 +69,8 @@ def as_piece(placement):
         return placement
     member = replace(placement, piece_id=placement.piece_id or placement.cube_id)
     return PiecePlacement(member.piece_id, member.color_name, (member,),
-                          member.source_position, member.position, member.quaternion)
+                          member.source_position, member.position, member.quaternion,
+                          member.misplaced)
 
 
 def group_pieces(placements, cube_size=TARGET_CUBE_SIZE):
@@ -79,6 +87,8 @@ def group_pieces(placements, cube_size=TARGET_CUBE_SIZE):
         for index, member in enumerate(members):
             if member.piece_size != len(members) or member.color_name != first.color_name:
                 raise ValueError(f"Inconsistent piece {piece_id!r} size or color")
+            if member.misplaced != first.misplaced:
+                raise ValueError(f"Piece {piece_id!r} must flag all or none of its cubes misplaced")
             if abs(np.dot(member.quaternion, first.quaternion)) < 1 - 1e-7:
                 raise ValueError(f"Inconsistent piece {piece_id!r} orientation")
             expected = np.asarray(first.position) + rotation @ np.array([0, index * cube_size, 0])
@@ -86,7 +96,8 @@ def group_pieces(placements, cube_size=TARGET_CUBE_SIZE):
                 raise ValueError(f"Piece {piece_id!r} members must form a straight glued bar")
         result.append(PiecePlacement(piece_id, first.color_name, tuple(members),
                       tuple(np.mean([m.source_position for m in members], axis=0)),
-                      tuple(np.mean([m.position for m in members], axis=0)), first.quaternion))
+                      tuple(np.mean([m.position for m in members], axis=0)), first.quaternion,
+                      first.misplaced))
     return tuple(result)
 
 
@@ -256,17 +267,28 @@ def _parse_table_layout(data, target_cube_size, path, require_ids):
                     or type(piece_index) is not int or not 0 <= piece_index < piece_size):
                 raise ValueError(f"Cube {cube_index} has invalid piece membership")
 
+        misplaced = cube.get("misplaced", False)
+        if "misplaced" in cube and misplaced is not True:
+            raise ValueError(f"Cube {cube_index} misplaced must be absent or true.")
+
         source_position = np.asarray(cube["position"], dtype=float)
         if source_position.shape != (3,) or not np.all(np.isfinite(source_position)):
             raise ValueError(f"Cube {cube_index} has an invalid position.")
         half_cube = source_cube_size / 2
+        if misplaced:
+            # A misplaced cube is wherever physics left it (possibly off the
+            # table or tipped over); only reject poses no simulator could report.
+            if (abs(source_position[0]) > MISPLACED_HORIZONTAL_LIMIT
+                    or abs(source_position[2]) > MISPLACED_HORIZONTAL_LIMIT
+                    or source_position[1] < MISPLACED_LOWEST_CENTER):
+                raise ValueError(f"Cube {cube_index} misplaced pose is out of range.")
         # OpenUp accepts centers on the table boundary, including the natural
         # half-cube overhang at its edge.
-        if abs(source_position[0]) > source_width / 2 + 1e-5:
+        elif abs(source_position[0]) > source_width / 2 + 1e-5:
             raise ValueError(f"Cube {cube_index} center is beyond the table width.")
-        if abs(source_position[2]) > source_depth / 2 + 1e-5:
+        elif abs(source_position[2]) > source_depth / 2 + 1e-5:
             raise ValueError(f"Cube {cube_index} center is beyond the table depth.")
-        if source_position[1] < half_cube - 1e-5:
+        elif source_position[1] < half_cube - 1e-5:
             raise ValueError(f"Cube {cube_index} extends below the table surface.")
 
         transform = np.asarray(cube["object_to_table"], dtype=float)
@@ -301,6 +323,7 @@ def _parse_table_layout(data, target_cube_size, path, require_ids):
             CubePlacement(
                 cube_id=cube_id,
                 piece_id=piece_id, piece_index=piece_index, piece_size=piece_size,
+                misplaced=misplaced,
                 color_name=color_name,
                 source_position=tuple(float(value) for value in source_position),
                 position=tuple(float(value) for value in workspace_position),
